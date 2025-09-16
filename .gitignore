@@ -1,0 +1,37 @@
+# General Project ignored files
+.vscode
+.ansible
+
+build/
+cache/
+
+# Python specific ignored files
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environments
+.env
+.venv/
+
+# Distribution / packaging
+dist/
+*.egg-info/
+.eggs/
+pip-wheel-metadata/
+*.egg
+*.whl
+
+# Installer / pip
+pip-log.txt
+
+# Testing / coverage
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Type checker caches
+.mypy_cache/
+.pyre/
