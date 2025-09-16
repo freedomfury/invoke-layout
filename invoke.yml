@@ -1,0 +1,11 @@
+---
+gls:
+  container:
+    default:
+      image: "docker.io/alpine:latest"
+    initialize:
+      image: "almalinux/10-minimal"
+
+run:
+  echo: true
+  echo_format: "$ \e[0;90m{command}\e[0m"
