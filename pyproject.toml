@@ -1,0 +1,9 @@
+[project]
+name = "invoke-layout"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.13.7"
+dependencies = [
+    "invoke>=2.2.0",
+]
