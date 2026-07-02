@@ -1,20 +1,15 @@
-import os
-import sys
-import importlib
-import uuid
-import shlex
 import functools
-
+import importlib
+import os
+import shlex
+import sys
 from contextlib import contextmanager
+from typing import Any, Callable, Optional
+
 from invoke.collection import Collection
 from invoke.context import Context
 from invoke.runners import Result
 from invoke.tasks import Task
-from typing import Any, Callable, Optional
-
-
-EXCLUDED_FOLDERS = ["/"]
-INIT_SESSION_ID = str(uuid.uuid4())
 
 
 def in_container() -> bool:
@@ -38,6 +33,7 @@ def _container_disabled() -> bool:
 
 
 def _resolve_image(ctx: Context, image: Optional[str]) -> str:
+    """Pick the container image: explicit arg -> config -> error at call time."""
     if image:
         return image
     try:
@@ -54,6 +50,14 @@ def _resolve_image(ctx: Context, image: Optional[str]) -> str:
 
 @contextmanager
 def container(ctx: Context, image: Optional[str] = None):
+    """Run a block of ``ctx.run(...)`` calls inside an ephemeral podman container.
+
+    Swaps ``ctx.run`` for the block's duration so each command becomes a
+    ``podman exec`` into a started container; restores it (and tears the
+    container down) on exit. Runs the body on the host as-is when opted out
+    (``GLS_NO_CONTAINER``), already inside a container, or a container is
+    already active for this ``ctx``.
+    """
     # Guard: explicit opt-out, already contained (process-level), or an active
     # container on this ctx -- in every case run the body as-is (no new podman).
     # _container_disabled() is first so an explicit opt-out short-circuits and
@@ -117,16 +121,22 @@ def containerized(image: Optional[str] = None) -> Callable:
         @containerized(image="docker.io/alpine:latest")
         def build(ctx): ...
     """
-    def deco(fn: Callable) -> Callable:
+    def decorator(fn: Callable) -> Callable:
         @functools.wraps(fn)
         def wrapper(ctx: Context, *args: Any, **kwargs: Any) -> Any:
             with container(ctx, image):
                 return fn(ctx, *args, **kwargs)
         return wrapper
-    return deco
+    return decorator
 
 
-def _init() -> Collection:
+def _load_namespace() -> Collection:
+    """Build the task namespace by discovering tasks under this package.
+
+    Registers top-level ``@task`` functions defined in this file, then walks
+    ``tasks/`` and attaches each leaf module as a dotted sub-collection
+    (e.g. ``tasks/tools/generic.py`` -> ``tools.generic``).
+    """
     root = Collection()
     real_path = os.path.dirname(os.path.abspath(__file__))
     pkg = __name__  # "tasks" -- this package's importable name
@@ -145,7 +155,7 @@ def _init() -> Collection:
 
     # The root package (this very file, tasks/__init__.py) is the one
     # __init__.py that is NOT ignored: any @task defined at its top level
-    # becomes a bare top-level task. Define such tasks above `ns = _init()`
+    # becomes a bare top-level task. Define such tasks above `ns = _load_namespace()`
     # so they exist when this runs. We attach them straight to the root.
     root_pkg = importlib.import_module(pkg)
     for obj in vars(root_pkg).values():
@@ -155,8 +165,6 @@ def _init() -> Collection:
     for cur, _, files in os.walk(real_path):
         rel = os.path.relpath(cur, real_path)
         parts = () if rel == "." else tuple(rel.split(os.sep))
-        if any(p in EXCLUDED_FOLDERS for p in parts):
-            continue
         if not parts:
             # the root tasks/ dir holds folders only -- no loose modules
             continue
@@ -165,7 +173,7 @@ def _init() -> Collection:
             if not file.endswith(".py") or file == "__init__.py":
                 continue
             package = os.path.splitext(file)[0]
-            module = ".".join((pkg,) + parts + (package,))  # tasks.builds.aws
+            module = ".".join((pkg,) + parts + (package,))  # tasks.tools.generic
             try:
                 imported = importlib.import_module(module)
             except ModuleNotFoundError:
@@ -177,4 +185,4 @@ def _init() -> Collection:
     return root
 
 
-ns = _init()
+ns = _load_namespace()
