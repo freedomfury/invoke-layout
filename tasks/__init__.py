@@ -1,27 +1,129 @@
 import os
 import sys
 import importlib
-import inspect
 import uuid
+import shlex
+import functools
 
+from contextlib import contextmanager
 from invoke.collection import Collection
 from invoke.context import Context
 from invoke.runners import Result
 from invoke.tasks import Task
-from typing import Any, Optional
-from pprint import pprint
+from typing import Any, Callable, Optional
 
 
 EXCLUDED_FOLDERS = ["/"]
 INIT_SESSION_ID = str(uuid.uuid4())
 
 
-def crun(ctx: Context, command: str, **kwargs: Any) -> Optional[Result]:
-    """Wrapper around run in command in podman container"""
-    pprint(inspect.stack()[1])
+def in_container() -> bool:
+    """Best-effort: is THIS process already inside a container?"""
+    return (
+        os.path.exists("/run/.containerenv")   # podman
+        or os.path.exists("/.dockerenv")       # docker
+        or bool(os.environ.get("container"))   # podman / systemd
+    )
 
-    result = ctx.run(command, **kwargs)
-    return result
+
+def _container_disabled() -> bool:
+    """True if the caller explicitly opted out of running in a container.
+
+    Set ``GLS_NO_CONTAINER`` (any non-empty value) to run tasks on the host
+    instead of starting a podman container -- e.g. for local testing. Checked
+    *before* ``in_container`` in the guard, so an explicit opt-out skips
+    container detection entirely.
+    """
+    return bool(os.environ.get("GLS_NO_CONTAINER"))
+
+
+def _resolve_image(ctx: Context, image: Optional[str]) -> str:
+    if image:
+        return image
+    try:
+        default = ctx.config.gls.container.default.image
+    except (AttributeError, KeyError):
+        default = None
+    if default:
+        return default
+    raise ValueError(
+        "containerized: no image specified. Pass image=... to @containerized "
+        "or set gls.container.default.image in invoke.yml."
+    )
+
+
+@contextmanager
+def container(ctx: Context, image: Optional[str] = None):
+    # Guard: explicit opt-out, already contained (process-level), or an active
+    # container on this ctx -- in every case run the body as-is (no new podman).
+    # _container_disabled() is first so an explicit opt-out short-circuits and
+    # skips container detection entirely.
+    if (
+        _container_disabled()
+        or in_container()
+        or getattr(ctx, "_in_active_container", False)
+    ):
+        yield ctx
+        return
+
+    resolved = _resolve_image(ctx, image)  # fails here (call time) if missing
+
+    root = os.getcwd()
+    home = os.environ.get("HOME", root)
+    start = (
+        "podman run -d --rm --init --userns=keep-id "
+        f"-v {shlex.quote(f'{root}:{root}')} "
+        f"-w {shlex.quote(root)} "
+        f"-e HOME={shlex.quote(home)} "
+        f"{shlex.quote(resolved)} sleep infinity"
+    )
+    cid = ctx.run(start, hide=True).stdout.strip()
+
+    original_run = ctx.run
+
+    def container_run(command: str, **kwargs: Any) -> Optional[Result]:
+        workdir = ctx.cwd or root
+        wrapped = (
+            f"podman exec -w {shlex.quote(workdir)} {shlex.quote(cid)} "
+            f"sh -c {shlex.quote(command)}"
+        )
+        # Suppress Invoke's host-side `cd <cwd> &&` prefix (Context._prefix_commands):
+        # the directory is already applied inside the container via -w. A host `cd`
+        # is redundant, and to a container-only path it would fail and short-circuit.
+        cwds = ctx.command_cwds
+        saved = cwds[:]
+        cwds.clear()
+        try:
+            return original_run(wrapped, **kwargs)
+        finally:
+            cwds.extend(saved)
+
+    ctx._in_active_container = True
+    try:
+        ctx.run = container_run       # transparent: body just calls ctx.run
+        yield ctx
+    finally:
+        ctx.run = original_run
+        ctx._in_active_container = False
+        original_run(f"podman rm -f {shlex.quote(cid)}", hide=True, warn=True)
+
+
+def containerized(image: Optional[str] = None) -> Callable:
+    """Run the whole task inside a container.
+
+    MUST be the INNER decorator, with @task outermost:
+
+        @task
+        @containerized(image="docker.io/alpine:latest")
+        def build(ctx): ...
+    """
+    def deco(fn: Callable) -> Callable:
+        @functools.wraps(fn)
+        def wrapper(ctx: Context, *args: Any, **kwargs: Any) -> Any:
+            with container(ctx, image):
+                return fn(ctx, *args, **kwargs)
+        return wrapper
+    return deco
 
 
 def _init() -> Collection:
